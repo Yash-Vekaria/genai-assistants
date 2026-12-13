@@ -2,6 +2,8 @@ import os
 import sys
 import json
 import csv
+import gzip
+import zlib
 from datetime import datetime, timedelta
 from mitmproxy.io import FlowReader
 import socket
@@ -10,7 +12,11 @@ from json import JSONDecodeError
 
 # Only EXTENSION_NAME needs to be changed if the same directory structure if followed
 # EXTENSION_NAME = "Merlin" # "Monica", "Sider", "Perplexity", "Merlin", "Max.AI", "Harpa", "ChatGPT4Google", "TinaMind", "WiseOne", "ChatsNow",  "Max.AI", "Copilot"
-EXTENSION_NAME = sys.argv[1] if len(sys.argv) > 1 else ""
+# Usage: python parse_flows_to_csvs.py <extension> [--all]
+#   --all  keep every request in the .flow files (skip the Extension / Disconnect / keyword filter below)
+ARGS = [a for a in sys.argv[1:] if not a.startswith("--")]
+KEEP_ALL = "--all" in sys.argv[1:]
+EXTENSION_NAME = ARGS[0] if ARGS else ""
 
 FLOW_DIRECTORY = f"./flows/{EXTENSION_NAME}"
 OUTPUT_DIR = f"./outputs/{EXTENSION_NAME}"
@@ -82,6 +88,25 @@ def is_text_content(content_type):
         or mime_type.endswith("+xml")
     )
 
+def decode_body(message, content_type):
+    # Some clients (e.g. ChatGPT's Statsig analytics events) send gzip-compressed bodies
+    # without a Content-Encoding header, so decompress those before treating them as text.
+    # strict=False: if the Content-Encoding header is wrong (e.g. says gzip but isn't), use the raw bytes
+    content = message.get_content(strict=False)
+    if not content:
+        return ""
+    if content[:2] == b"\x1f\x8b":
+        try:
+            return gzip.decompress(content).decode("utf-8")
+        except (OSError, EOFError, zlib.error, UnicodeDecodeError):
+            pass
+    if is_text_content(content_type):
+        try:
+            return message.get_text(strict=False)
+        except (ValueError, UnicodeError):
+            return "[Unable to Decode Text]"
+    return "[Non-text/Binary Content]"
+
 # Function to parse .flow files and extract data
 def parse_flow_files(flow_dir, output_dir):
     global DISCONNECT_JSON;
@@ -144,15 +169,7 @@ def parse_flow_files(flow_dir, output_dir):
                     size = len(response.content or b"")
                     content_type  = response.headers.get("content-type", "")
 
-                    if response.content and is_text_content(content_type):
-                        try:
-                            response_body = response.get_text(strict=False)
-                        except (ValueError, UnicodeError):
-                            response_body = "[Unable to Decode Text]"
-                    elif response.content:
-                        response_body = "[Non-text/Binary Content]"
-                    else:
-                        response_body = ""
+                    response_body = decode_body(response, content_type)
                 else:
                     response_body = ""
                     size = 0
@@ -172,15 +189,7 @@ def parse_flow_files(flow_dir, output_dir):
                 # payload = parse_payload(request.content, request.headers)
                 request_content_type = request.headers.get("content-type", "")
 
-                if request.content and is_text_content(request_content_type):
-                    try:
-                        payload = request.get_text(strict=False)
-                    except (ValueError, UnicodeError):
-                        payload = "[Unable to Decode Text]"
-                elif request.content:
-                    payload = "[Non-text/Binary Content]"
-                else:
-                    payload = ""
+                payload = decode_body(request, request_content_type)
 
                 request_headers = request.headers
                 response_headers = response.headers if response else {}
@@ -188,8 +197,10 @@ def parse_flow_files(flow_dir, output_dir):
                 origin_header = request_headers.get("origin", "")
                 context = "Extension" if origin_header.startswith("chrome-extension://") else "Foreground"
 
-                # Considering only Extension, ATS data or data related to LLMs
-                if (context == "Extension") or (disconnect_category in categories_of_interest):
+                # Considering only Extension, ATS data or data related to LLMs (unless --all)
+                if KEEP_ALL:
+                    pass
+                elif (context == "Extension") or (disconnect_category in categories_of_interest):
                     pass
                 elif disconnect_category not in categories_of_interest:
                     # if any(word in payload.lower() or word in response_body.lower() or word in request_url.lower() or word in response_body.lower() or word in cookies for word in ["chatgpt", "openai", EXTENSION_NAME.lower()]):
@@ -253,7 +264,8 @@ def parse_flow_files(flow_dir, output_dir):
    
         output_csv = os.path.join(OUTPUT_DIR, os.path.splitext(filename)[0]) + ".csv" 
 
-        with open(f"{output_csv}", "w", newline="", encoding="utf-8") as csvfile:
+        # errors="replace": write any undecodable leftover characters as "?" instead of crashing
+        with open(f"{output_csv}", "w", newline="", encoding="utf-8", errors="replace") as csvfile:
             writer = csv.DictWriter(csvfile, fieldnames=fieldnames, lineterminator="\n")
             writer.writeheader()
             writer.writerows(output_rows)
